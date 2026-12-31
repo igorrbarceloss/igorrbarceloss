@@ -194,7 +194,7 @@ def planejar(video, pasta, R):
             if a - .12 <= s < b and e > b: return b - .05
         return s
     T0 = lambda c: c['t'] if 't' in c else st(c['linhas'][0][0])
-    cob = [(T0(c), st(c['ate'])) for c in R.get('cartoes', [])]
+    cob = [(T0(c), st(c['ate'])) for c in R.get('cartoes', [])] + [(st(c['de']), st(c['ate'])) for c in R.get('imagens', [])]
     if not os.path.exists(arq):
         run(['ffmpeg', '-v', 'error', '-y', '-i', video, '-an', '-vf', f'fps={FPS},scale=386:684:force_original_aspect_ratio=increase,crop=386:684,format=gray', '-f', 'rawvideo', arq])
     nq = os.path.getsize(arq) // (386 * 684); fim = min(fim, nq / FPS)
@@ -203,17 +203,24 @@ def planejar(video, pasta, R):
     with mp.get_context('spawn').Pool(4) as pool: C = [c for c in pool.map(_pausa, X, 1) if c]
     T = Tempo(ini, fim, C)
     print(f'{len(X)} pausas longas, {len(C)} encurtadas; {T.n / FPS:.1f}s'); q = lambda k: T.q(st(k))
-    ev = dict(leg=[], pil=[], car=[], zoom=[])
+    ev = dict(leg=[], pil=[], car=[], zoom=[], img=[])
     for c in R.get('cartoes', []):
         ev['car'].append((T.q(T0(c)), q(c['ate']), [(T.q(T0(c)) if n == 0 else q(l[0])) for n, l in enumerate(c['linhas'])], [l[1] for l in c['linhas']], c.get('fundo', 'branco')))
     g = R.get('gancho')
     if g: ev['pil'].append((0, round(g['dura'] * FPS), [2 + n * 8 for n in range(len(g['linhas']))], g['linhas'], False))
     for c in R.get('palavras', []):
-        ev['pil'].append((q(c['linhas'][0][0]), q(c['ate']), [q(l[0]) for l in c['linhas']], [l[1] for l in c['linhas']], c.get('sem_legenda', False)))
+        ev['pil'].append((q(c['linhas'][0][0]), q(c['ate']), [q(l[0]) for l in c['linhas']], [l[1] for l in c['linhas']], not c.get('com_legenda', False)))
+    for c in R.get('imagens', []): ev['img'].append((q(c['de']), q(c['ate']), os.path.join(R.get('pasta_imagens', ''), c['arquivo'])))
     L = [l for l in R['legendas'] if l[2]]
     for n, (a, b, t) in enumerate(L):
         s, e = q(a), T.q(P[b]['end']) + 8; nx = q(L[n + 1][0]) if n + 1 < len(L) else T.n
-        ev['leg'].append((s, nx if nx - e < 20 else min(e, nx), t))
+        e = nx if nx - e < 20 else min(e, nx)
+        # um texto por vez: a legenda sai quando há texto grande ou cartão na mesma hora
+        for x, y in [(p[0], p[1]) for p in ev['pil'] if p[4]] + [(p[0], p[1]) for p in ev['car']]:
+            if min(e, y) - max(s, x) > .3 * (e - s): s = e
+            elif s < x < e: e = x
+            elif s < y < e: s = y
+        if e - s > 8: ev['leg'].append((s, e, t))
     for c in R.get('zooms', []): ev['zoom'].append((q(c['de']), q(c['ate']), c.get('z', 1.12)))
     return T, ev, (w, h)
 
@@ -231,7 +238,7 @@ def quadros(video, dim, R, itens, lo, hi):
     """Gera os quadros lo..hi já corrigidos de cor, lendo a gravação em ordem (pouca memória)."""
     w, h = dim; e = min(1, W / w); w, h = round(w * e / 2) * 2, round(h * e / 2) * 2
     ds = lambda x: (x, x) if isinstance(x, int) else x[:2]
-    p0 = ds(itens[lo])[0]; vf = f"fps={FPS},hqdn3d=1.2:1.2:4:4" + (',hflip' if R.get('espelhar') else '') + f",scale={w}:{h}:flags=lanczos,{CORES[R.get('cor', 'cinema')]},format=rgb24"
+    p0 = ds(itens[lo])[0]; vf = f"fps={FPS}" + (',hqdn3d=1.2:1.2:4:4' if dim[0] < 1000 else '') + (',hflip' if R.get('espelhar') else '') + f",scale={w}:{h}:flags=lanczos,{CORES[R.get('cor', 'cinema')]},format=rgb24"
     pr = subprocess.Popen(['ffmpeg', '-v', 'fatal', '-ss', f'{max(0, p0 / FPS - .001):.4f}', '-i', video, '-an', '-vf', vf, '-threads', '2', '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
     buf, prox, ult = {}, p0, None
     def pega(n):
@@ -249,6 +256,25 @@ def quadros(video, dim, R, itens, lo, hi):
         for k in [k for k in buf if k < a]: del buf[k]
         yield n, f
     pr.kill(); pr.wait()
+
+
+def imagem(arq, k, n, inverte):
+    """Foto (movimento lento) ou vídeo de apoio, em tela cheia, com a mesma cor do resto."""
+    import cv2
+    if arq.lower().endswith(('.mp4', '.mov', '.webm')):
+        c = cv2.VideoCapture(arq); c.set(cv2.CAP_PROP_POS_MSEC, 1000 * k / FPS); ok, f = c.read()
+        if not ok: sys.exit(f'Vídeo de apoio curto demais: {arq}')
+        f, z = cv2.cvtColor(f, cv2.COLOR_BGR2RGB), 1
+    else:
+        c = getattr(imagem, 'c', {}); imagem.c = c
+        if arq not in c:
+            if not os.path.exists(arq): sys.exit(f'Imagem não encontrada: {arq}')
+            f = cv2.cvtColor(cv2.imread(arq), cv2.COLOR_BGR2RGB).astype(np.float32); y = f.mean(2, keepdims=True)
+            f = (y + (f - y) * .88) * .9; h, w = f.shape[:2]; a, b = np.mgrid[-1:1:h * 1j, -1:1:w * 1j]
+            c.clear(); c[arq] = np.clip(f * (1 - .22 * np.clip(a * a + b * b - .5, 0, 1.5))[..., None], 0, 255).astype(np.uint8)
+        f = c[arq]; p = k / max(1, n); z = 1.02 + .10 * (1 - p if inverte else p)
+    h, w = f.shape[:2]; e = max(W / w, H / h) * z
+    return cv2.warpAffine(f, np.float32([[e, 0, (W - w * e) / 2], [0, e, (H - h * e) / 2]]), (W, H), flags=cv2.INTER_AREA if e < .6 else cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
 def pedaco(x):
@@ -270,10 +296,12 @@ def pedaco(x):
             q = np.full((H, W, 3), 250 if br else 12, np.uint8)
             cola(q, art(('c', a, v), lambda: _pre(pilha(ls, v, PRETO if br else CREME, True, 190, 900, 900))), 0)
         else:
+            im = next((c for c in enumerate(ev['img']) if c[1][0] <= n < c[1][1]), None)
             h, w = f.shape[:2]; e = max(W / w, H / h) * z[n]; px, py = cx * w, cy * h
             tx = min(0, max(W - w * e, W * cx - px * e)); ty = min(0, max(H - h * e, H * cy - py * e))
-            q = cv2.warpAffine(f, np.float32([[e, 0, tx], [0, e, ty]]), (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-            s = .55 if w < 700 else .25; q = cv2.addWeighted(q, 1 + s, cv2.GaussianBlur(q, (0, 0), 2.2), -s, 0)
+            if im: q = imagem(im[1][2], n - im[1][0], im[1][1] - im[1][0], im[0] % 2)
+            else: q = cv2.warpAffine(f, np.float32([[e, 0, tx], [0, e, ty]]), (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            s = .55 if w < 700 else .12; q = cv2.addWeighted(q, 1 + s, cv2.GaussianBlur(q, (0, 0), 2.2), -s, 0)
             if n < 9 and R.get('abertura_pb', True):       # preto e branco -> cor
                 k = max(0, (n - 2) / 7); g = cv2.cvtColor(cv2.cvtColor(q, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB); q = cv2.addWeighted(q, k, g, 1 - k, 0)
             p = next((c for c in ev['pil'] if c[0] <= n < c[1]), None)
@@ -289,9 +317,21 @@ def pedaco(x):
 
 
 # ---------------------------------------------------------------- som
+def limpa_voz(pasta):
+    """Tira ruído de carro/ambiente com DeepFilterNet (gratuito, local). Sem ele, usa o filtro simples do ffmpeg."""
+    b = f'{pasta}/deep-filter'
+    try:
+        if not os.path.exists(b):
+            import urllib.request
+            urllib.request.urlretrieve('https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/deep-filter-0.5.6-x86_64-unknown-linux-musl', b); os.chmod(b, 0o755)
+        run([b, '-D', '--atten-lim-db', '20', '-o', f'{pasta}/limpo', f'{pasta}/full.wav'], capture_output=True); return f'{pasta}/limpo/full.wav', ''
+    except Exception as x:
+        print('Limpeza de voz indisponível, usando filtro simples:', x); return f'{pasta}/full.wav', 'afftdn=nr=8:nf=-45,'
+
+
 def som(video, pasta, T):
     run(['ffmpeg', '-v', 'error', '-y', '-i', video, '-vn', '-ac', '1', '-ar', str(SR), '-af', 'aresample=async=1:first_pts=0', f'{pasta}/full.wav'])
-    w = wave.open(f'{pasta}/full.wav'); B = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32)
+    arq, extra = limpa_voz(pasta); w = wave.open(arq); B = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32)
     out = np.zeros(int(T.n / FPS * SR) + SR, np.float32); h = int(.04 * SR); r = np.linspace(0, 1, 2 * h); o = 0
     for n, (x, y) in enumerate(T.seg):
         i, f = n > 0, n < len(T.seg) - 1; z = B[round(x * SR) - h * i:round(y * SR) + h * f].copy()
@@ -300,7 +340,8 @@ def som(video, pasta, T):
         d = round(o * SR) - h * i; out[d:d + len(z)] += z; o += y - x
     c = wave.open(f'{pasta}/cut.wav', 'w'); c.setnchannels(1); c.setsampwidth(2); c.setframerate(SR)
     c.writeframes(np.clip(out[:int(T.n / FPS * SR)], -32768, 32767).astype(np.int16).tobytes()); c.close()
-    af = 'highpass=f=85,afftdn=nr=8:nf=-45,equalizer=f=3200:t=q:w=1.2:g=2.5,acompressor=threshold=-22dB:ratio=3:attack=8:release=160:makeup=2'
+    af = 'highpass=f=80,' + extra + ('equalizer=f=300:t=q:w=1:g=-2.5,equalizer=f=3400:t=q:w=1:g=3,treble=g=2.5:f=8000,deesser=i=0.25,'
+          'acompressor=threshold=-24dB:ratio=2.5:attack=10:release=180:makeup=2')
     e = run(['ffmpeg', '-hide_banner', '-i', f'{pasta}/cut.wav', '-af', af + ',loudnorm=I=-14:TP=-1.5:LRA=9:print_format=json', '-f', 'null', '-'], capture_output=True, text=True).stderr
     m = json.loads(e[e.rindex('{'):e.rindex('}') + 1])
     return (f"{af},loudnorm=I=-14:TP=-1.5:LRA=9:measured_I={m['input_i']}:measured_TP={m['input_tp']}:measured_LRA={m['input_lra']}"
